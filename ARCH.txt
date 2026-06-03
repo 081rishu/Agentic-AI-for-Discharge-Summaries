@@ -1,0 +1,129 @@
+================================================================================
+CLINICAL AGENTIC RAG SYSTEM: PRODUCTION IMPLEMENTATION ARCHITECTURE
+================================================================================
+Target System: Zero-Hallucination Clinical Discharge Summary Agent
+Document Scope: Mapping 10 Hard Requirements to "patient 2 (1).pdf" Messy Realities
+Reference Framework: 10-Stage Enterprise High-Scale Zero-Hallucination RAG Pipeline
+================================================================================
+
+This document details the operational architecture of a production-grade, state-machine-driven agentic RAG system. The pipeline is purposefully engineered to process chaotic, unstructured, and handwritten clinical notes (e.g., admission records, progress notes, laboratory flowcharts, and medication sheets found in "patient 2 (1).pdf") and compile a highly structured, clinically safe discharge summary draft.
+
+The architecture strictly adheres to the ultimate core guardrail: ABSOLUTE FAITHFULNESS TO SOURCE DOCUMENTS WITH ZERO TOLERANCE FOR FABRICATION OR CLINICAL HALLUCINATION.
+
+================================================================================
+PART 1: ARCHITECTURAL COMPLIANCE WITH THE 10 HARD REQUIREMENTS
+================================================================================
+
+REQ 01: A REAL AGENTIC LOOP (PLANNING & RE-PLANNING VIA REACT)
+--------------------------------------------------------------------------------
+* Principle: The system cannot operate as a fixed, linear pipeline. It must dynamically alter its execution path based on intermediate findings.
+* Mapping to "patient 2 (1).pdf":
+  - Initial Plan: Extract diagnoses from Page 1 Cover Sheet.
+  - Runtime Discovery: The agent notes on Page 1 that a "Urine culture and sensitivity" is sent but "report awaited".
+  - Re-Planning Trigger: Instead of halting, the state machine dynamically adjusts its task queue to actively search subsequent lab indices for matching identifiers, eventually finding the final results unattached on Page 41.
+
+REQ 02: LAYOUT-AWARE PDF INGESTION ENGINE (IMAGE STEP 01)
+--------------------------------------------------------------------------------
+* Principle: Plaintext line scrapers strip spatial layouts, corrupting tables and misreading handwritten notations.
+* Implementation Strategy: OpenAI Vision API
+  - Primary Approach: Use OpenAI's GPT-4 Vision to process each PDF page as an image. This handles:
+    * Handwritten text and complex layouts natively (no custom CV needed)
+    * Tabular data extraction from structured forms
+    * Poor-quality or compressed scans
+  - Secondary Text Extraction: Use pdfplumber for text-only pages (admission dates, lab names) as a fallback
+  - Page Processing Strategy:
+    1. Convert PDF to images using pdf2image (one page per image)
+    2. For each page, call OpenAI Vision API with instruction: "Extract all clinical data from this page. Return as structured text, preserving table headers, values, and any handwritten notes."
+    3. Fallback to pdfplumber if Vision extraction returns empty or incomplete
+    4. Cache vision responses locally to avoid re-processing the same pages
+* Mapping to "patient 2 (1).pdf":
+  - Page 6 (Handwritten CBC table) and Page 25 (Diabetes Monitoring Chart): Vision API reliably extracts handwritten values like "1.28 Lakhs/cu.mm", "443 mg/dL"
+  - Pages 37-39 (Compressed ICU flowsheets): Vision handles degraded quality that would fail simple OCR
+  - Efficiency: Process only relevant pages (cover, labs, medications, notes) on-demand rather than entire PDF upfront
+
+REQ 03 & REQ 04: NO FABRICATION & HANDLING PENDING/MISSING DATA (IMAGE STEP 05 & 07)
+--------------------------------------------------------------------------------
+* Principle: Core clinical guardrail. The system is legally prohibited from guessing or inferring missing values. Missing data must be explicitly flagged.
+* Mapping to "patient 2 (1).pdf":
+  - On Page 1, the cover note states "Urine culture and sensitivity sent - report awaited". 
+  - If the agent compiles before processing Page 41, it MUST NOT assume a positive or negative result based on the patient being treated with Meropenem. It populates the field strictly with: `[PENDING CLINICIAN REVIEW: UNRESOLVED DOCUMENTATION GAP]`.
+  - Once it successfully retrieves Page 41, it securely resolves the field to: `"No Significant Bacteriuria" (Source: Page 41, Labs Module)`.
+
+REQ 05: MEDICATION RECONCILIATION ENGINE (IMAGE STEP 06)
+--------------------------------------------------------------------------------
+* Principle: Compares baseline admission/ward therapies with the outgoing discharge card. Omissions or adjustments without documented clinical reasoning must be aggressively flagged.
+* Mapping to "patient 2 (1).pdf":
+  - Admission/Inpatient State: Case Records and Drug Charts (Pages 25, 43, 44, 51) verify the patient was placed on intense insulin therapy (Human Actrapid sliding scale, Insulin Lantus 10 U s/c) for DKA and Type 2 Diabetes, along with Thyroid treatment and IV Antibiotics (Meromac 1gm).
+  - Discharge Advice State: Page 2 lists the outgoing outpatient prescription chart (Tab Raciper, Tab Emeset, Tab Oflox TZ, etc.).
+  - Reconciliation Output: The agent detects that Insulin, Thyroid medication, and IV antibiotic transitions are completely omitted from the discharge advice card with no medical justification. It halts automated formatting and outputs:
+    `[FLAG: MEDICATION RECONCILIATION DISCREPANCY] High-risk chronic maintenance therapies (Insulin Lantus for T2DM, Thyroid therapy) managed actively during admission are missing entirely from the outpatient discharge list.`
+
+REQ 06: HANDLING CONFLICTING INFORMATION (IMAGE STEP 04)
+--------------------------------------------------------------------------------
+* Principle: When source documents provide opposing data, the agent must never arbitrarily pick one or attempt to resolve it behind the scenes.
+* Mapping to "patient 2 (1).pdf":
+  - Contradiction: Page 1 cover summary charts assert: `DIAGNOSIS: 1) Acute Gastroenteritis with Dehydration, 2) Urinary Tract Infection`.
+  - Internal Reality: Inpatient clinical notes, physician consultation sheets (Pages 3, 43, 54), and the Plain CT KUB radiology report (Page 41) explicitly declare the primary life-threatening conditions to be: `Diabetic Ketoacidosis (DKA), Uncontrolled Type 2 Diabetes, and Acute Pyelonephritis`.
+  - Agent Action: The agent uses `flag_clinical_conflict()` to preserve both views, highlighting the discrepancy prominently for the clinician:
+    `[FLAG: CLINICAL DIAGNOSTIC CONFLICT] Page 1 cover note states Acute Gastroenteritis and UTI. Inpatient ICU charting, consultant notes, and CT imaging explicitly document a primary diagnosis of DKA and Acute Pyelonephritis.`
+
+REQ 07: DECISION-DRIVEN TOOL EXECUTION
+--------------------------------------------------------------------------------
+* Principle: The agent must determine on its own accord when to invoke external microservices or lookups based on processed variables.
+* Mapping to "patient 2 (1).pdf":
+  - When parsing the outpatient medications on Page 2, the agent reads `TAB. OFLOX TZ` (Ofloxacin + Tinidazole).
+  - Recognizing a high-risk cardiac profile (the patient experienced Tachycardia with an extreme Heart Rate of 149 bpm recorded on ICU charts Page 6 and 27), the agent autonomously chooses to invoke a mocked external `check_drug_safety_interactions()` tool. 
+  - The tool returns an alert for severe drug-induced QT prolongation risks under metabolic distress conditions, causing the agent to elevate the section priority.
+
+REQ 08: ROBUST FAILURE HANDLING
+--------------------------------------------------------------------------------
+* Principle: API timeouts, empty payloads, or unreadable document segments must never crash the system or masquerade as a successful loop iteration.
+* Mapping to "patient 2 (1).pdf":
+  - Pages 37-39 are highly compressed, distorted, handwritten ICU flowsheets. A regional visual-OCR sweep on these pages might return an empty string or crash due to payload exceptions.
+  - Every tool execution is isolated inside strict try-except-fallback wrappers. If a block fails, the system logs the state error, tracks it inside `agent_state.accumulated_flags`, and alerts the planner to shift attention or mark the section as unreadable.
+
+REQ 09: CONTROL (DETERMINISTIC ITERATION CEILING)
+--------------------------------------------------------------------------------
+* Principle: Prevents non-deterministic prompt logic from entering infinite loops, running up excessive API billings, or hanging the server.
+* Mapping to "patient 2 (1).pdf":
+  - Because "patient 2 (1).pdf" is a continuous, messy 71-page dump, an uncontrolled agent could get trapped bouncing between repetitive nursing logs.
+  - The runtime loop is restricted by an immutable Python condition: `while state.current_step < 12:`. If a resolution isn't met by step 12, the loop is cut off and the partial state is immediately dumped for review.
+
+REQ 10: OBSERVABILITY (THE STEP-BY-STEP REASONING TRACE) (IMAGE STEP 10)
+--------------------------------------------------------------------------------
+* Principle: Full operational auditing. The system must emit an unbroken plaintext log file detailing its precise chronological internal mechanics.
+* Output Format Requirement:
+  Every execution step writes directly to an external `output/patient_002_trace.txt` file structured exactly as follows:
+  `Iteration Step -> Reasoning -> Tool/Action Chosen -> Inputs -> Tool Result Output -> Next Evaluation Decision`.
+
+================================================================================
+PART 2: IMMEDIATE IMPLEMENTATION PRIORITIES FOR PART 1
+================================================================================
+
+The pipeline prioritizes the core safety guarantees and clinical requirements over premature optimization:
+
+* PDF Processing Layer:
+  - Tool: `extract_pdf_pages(pdf_path, page_numbers) -> List[str]`
+  - Delegates to OpenAI Vision API for complex/handwritten pages
+  - Caches responses locally in `output/cache/{patient_id}_page_{num}.txt`
+
+* Retrieval Strategy:
+  - Dense vector embeddings (in-memory FAISS or simple dict lookup for single patient)
+  - Chunks: By clinical section (Admission Note, Labs, Medications, Discharge Summary)
+  - No BM25 initially; added only if precision is insufficient
+
+* Information Extraction:
+  - Structured JSON schema for discharge summary
+  - Every field includes `source_page` and `confidence` ("HIGH" = direct quote, "MEDIUM" = inferred from context, "MISSING" = not found)
+  - Core sections: demographics, diagnoses, hospital course, procedures, medications, allergies, labs, follow-up, pending results, condition at discharge
+
+* Tool Suite:
+  - `check_medication_interactions(drug_list, patient_conditions) -> List[str]` — mocked initially, returns safety alerts
+  - `flag_for_clinician_review(section, reason, severity) -> None` — appends to trace and output flags
+  - `resolve_information_conflict(source_1, source_2) -> {"conflict": True, "sources": [...]}`
+
+* Control & Observability:
+  - Iteration limit: 12 steps hard cap
+  - Step trace: Each iteration writes `{step, action, tool_called, input, output, next_state}` to `output/patient_{id}_trace.jsonl`
+  - Failure handling: All tool calls wrapped in try-except; failures logged as flags, not crashes
+================================================================================
